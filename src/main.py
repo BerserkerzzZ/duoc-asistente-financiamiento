@@ -6,7 +6,8 @@ Uso:
     python -m src.main --sesion ID      # retoma una sesión anterior
     python -m src.main --usuario ana    # activa la memoria de largo plazo para "ana" (un apodo)
     python -m src.main --usuario ana --umbral 0.35   # recupera conversaciones menos parecidas
-    python -m src.main --traza          # muestra el plan de cada pregunta
+    python -m src.main --traza          # muestra el plan y las métricas de cada pregunta
+    python -m src.main --sin-metricas   # no escribe registros/metricas.jsonl
     python -m src.main --fragmentos --marcar "descuentos legales"
                                         # lista los fragmentos que recibió el modelo y marca
                                         # los que contienen la frase
@@ -19,6 +20,7 @@ from src.agent.agente_planificado import responder_con_traza, EstadoSesion
 from src.memory.corto_plazo import MemoriaCortoPlazo
 from src.memory.largo_plazo import MemoriaLargoPlazo
 from src.evidencia import registrar_turno, CARPETA_EVIDENCIA
+from src.observabilidad import escribir_registro, CARPETA_METRICAS
 from src.tools.privacidad import enmascarar_datos_personales
 
 
@@ -56,6 +58,27 @@ def lineas_de_memoria(largo_plazo, recuperados: list[dict]) -> list[str]:
     return lineas
 
 
+AVISO_DATOS_PERSONALES = "(Se ocultaron datos personales de tu mensaje antes de procesarlo.)"
+
+
+def aviso_datos_personales(salida: dict) -> str:
+    """Aviso para el estudiante cuando se enmascararon datos personales de su mensaje; vacío si no."""
+    return AVISO_DATOS_PERSONALES if salida.get("pii_enmascarado") else ""
+
+
+def linea_de_metricas(metricas: dict) -> str:
+    """Resumen de una línea de las métricas del turno, para mostrar con --traza."""
+    t, llm, r = metricas["tiempos_ms"], metricas["llm"], metricas["reintentos"]
+    tokens = f"{llm['tokens_total']} tokens"
+    if llm["llamadas_sin_uso"]:
+        tokens += " (incompleto: el proveedor no informó el uso en alguna llamada)"
+    return (
+        f"  [Métricas: total {t['total']:.0f} ms (planificador {t['planificador']:.0f}, memoria {t['memoria']:.0f}, "
+        f"recuperación {t['recuperacion']:.0f}, generación {t['generacion']:.0f}); "
+        f"{llm['llamadas']} llamada(s) al modelo, {tokens}; {r['cantidad']} reintento(s)]"
+    )
+
+
 def construir_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Asistente de orientación y beneficios - Duoc UC")
     parser.add_argument("--sesion", default=None, help="ID de una sesión anterior para retomarla")
@@ -65,6 +88,7 @@ def construir_parser() -> argparse.ArgumentParser:
     parser.add_argument("--usuario", default=None, help="apodo del usuario; activa la memoria de largo plazo (no uses tu RUT)")
     parser.add_argument("--umbral", type=float, default=None,
                         help="similitud mínima (0 a 1) para recuperar conversaciones anteriores; con --usuario")
+    parser.add_argument("--sin-metricas", action="store_true", help="no escribir las métricas de cada consulta en registros/metricas.jsonl")
     parser.add_argument("--sin-registro", action="store_true", help="no guardar el registro de la sesión en tests/evidencia/sesiones")
     return parser
 
@@ -83,6 +107,7 @@ def main():
     session_id = args.sesion or uuid.uuid4().hex[:8]
     memoria = MemoriaCortoPlazo(session_id)
     estado = EstadoSesion()
+    observador = None if args.sin_metricas else (lambda registro: escribir_registro(CARPETA_METRICAS, registro))
     largo_plazo = None
     if args.usuario:
         from src.retrieval.retriever import _embeddings   # mismo modelo de embeddings que la búsqueda
@@ -108,7 +133,8 @@ def main():
             break
 
         try:
-            salida = responder_con_traza(pregunta, memoria=memoria, estado=estado, largo_plazo=largo_plazo)
+            salida = responder_con_traza(pregunta, memoria=memoria, estado=estado, largo_plazo=largo_plazo,
+                                         observador=observador)
         except Exception as e:
             print(f"\nOcurrió un error al generar la respuesta: {e}")
             print("Verifica tu conexión, tu GROQ_API_KEY y tu MONGO_URI en el .env.\n")
@@ -123,16 +149,21 @@ def main():
                 print(f"  [salida cruda del planificador: {plan.crudo!r}]")
             for linea in lineas_de_memoria(largo_plazo, salida.get("recuperados") or []):
                 print(linea)
+            print(linea_de_metricas(salida["metricas"]))
 
         if args.fragmentos:
             print()
             mostrar_fragmentos(salida["resultados"], args.marcar)
 
+        aviso = aviso_datos_personales(salida)
+        if aviso:
+            print(f"\n{aviso}")
         print(f"\nAsistente: {salida['respuesta']}\n")
 
         if not args.sin_registro:
             try:
-                registrar_turno(CARPETA_EVIDENCIA, session_id, pregunta, salida, usuario=args.usuario)
+                registrar_turno(CARPETA_EVIDENCIA, session_id, salida.get("pregunta_enmascarada", pregunta), salida,
+                                usuario=args.usuario)
             except Exception as e:   # el registro nunca debe interrumpir la conversación
                 print(f"(No se pudo guardar el registro de la sesión: {e})\n")
 

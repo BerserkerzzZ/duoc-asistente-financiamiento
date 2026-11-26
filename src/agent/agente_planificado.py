@@ -26,6 +26,8 @@ from src.tools.consulta_mineduc import buscar_mineduc
 from src.tools.calculo_cobro import fragmento_de_calculo, nota_lectura_alternativa
 from src.tools.redactar_derivacion import generar_borrador, CARPETA_BORRADORES
 from src.memory.largo_plazo import formatear_recuperados
+from src.observabilidad import Traza, construir_registro, diferencia_uso, extraer_uso
+from src.tools.privacidad import enmascarar_datos_personales
 
 load_dotenv()
 
@@ -70,16 +72,42 @@ def _segundos_de_espera(texto_error: str) -> float:
 
 
 class _ConReintento:
-    """Envuelve un LLM y reintenta cuando Groq responde con límite de tasa (429)."""
+    """Envuelve un LLM: reintenta ante límite de tasa (429) y cuenta llamadas, tokens y reintentos."""
 
     def __init__(self, llm, intentos: int = INTENTOS_MAXIMOS):
         self._llm = llm
         self._intentos = intentos
+        self.llamadas = 0
+        self.tokens_entrada = 0
+        self.tokens_salida = 0
+        self.llamadas_sin_uso = 0   # llamadas cuya respuesta no informó tokens
+        self.reintentos = 0
+        self.espera_total_s = 0.0
+
+    def instantanea(self) -> dict:
+        """Estado actual de los contadores; la diferencia entre dos instantáneas es el consumo de un turno."""
+        return {
+            "llamadas": self.llamadas,
+            "tokens_entrada": self.tokens_entrada,
+            "tokens_salida": self.tokens_salida,
+            "llamadas_sin_uso": self.llamadas_sin_uso,
+            "reintentos": self.reintentos,
+            "espera_s": self.espera_total_s,
+        }
+
+    def _contar(self, respuesta) -> None:
+        self.llamadas += 1
+        uso = extraer_uso(respuesta)
+        if uso is None:
+            self.llamadas_sin_uso += 1
+        else:
+            self.tokens_entrada += uso["entrada"]
+            self.tokens_salida += uso["salida"]
 
     def invoke(self, mensajes):
         for intento in range(1, self._intentos + 1):
             try:
-                return self._llm.invoke(mensajes)
+                respuesta = self._llm.invoke(mensajes)
             except Exception as error:
                 texto = str(error)
                 es_limite = "429" in texto or "rate_limit" in texto
@@ -89,7 +117,12 @@ class _ConReintento:
                 if espera > ESPERA_MAXIMA_S:
                     raise   # esperas largas: mejor avisar que dejar el programa colgado
                 print(f"  [Groq alcanzó su límite por minuto; reintentando en {espera:.1f} s]")
+                self.reintentos += 1
+                self.espera_total_s += espera
                 time.sleep(espera)
+                continue
+            self._contar(respuesta)
+            return respuesta
 
 
 # Temperatura 0 en el planificador: la misma pregunta debe producir el mismo plan.
@@ -184,6 +217,7 @@ def ejecutar_plan(plan: Plan) -> list[dict]:
     resultados = []
     contador = 0
     for paso in plan.pasos:
+        inicio = time.perf_counter()
         if paso.fuente == "calculo":
             fragmentos = [fragmento_de_calculo(paso.parametros)]
         else:
@@ -197,6 +231,7 @@ def ejecutar_plan(plan: Plan) -> list[dict]:
             "fuente": paso.fuente,
             "consulta": paso.consulta,
             "fragmentos": fragmentos,
+            "ms": round((time.perf_counter() - inicio) * 1000, 1),
         })
     return resultados
 
@@ -345,7 +380,90 @@ def redactar_respuesta(pregunta: str, resultados: list[dict], historial: str = "
     return respuesta.content, metadatos.get("finish_reason") == "length"
 
 
-def responder_con_traza(pregunta: str, memoria=None, estado=None, largo_plazo=None) -> dict:
+def _ejecutar_turno(pregunta: str, memoria, estado, largo_plazo, traza: Traza) -> dict:
+    """Un turno de la conversación; deja en `traza` los tiempos y los datos que se registran como métricas."""
+    with traza.etapa("memoria"):
+        historial = memoria.texto() if memoria is not None else ""
+        recuperados: list[dict] = []
+        if largo_plazo is not None:
+            recuperados = largo_plazo.recuperar(pregunta, excluir_sesion=getattr(memoria, "session_id", None))
+    bloque_previo = formatear_recuperados(recuperados)
+    contexto = f"{historial}\n\n{bloque_previo}" if historial and bloque_previo else (historial or bloque_previo)
+
+    with traza.etapa("planificador"):
+        plan = crear_plan(pregunta, _llm_planificador, contexto)
+    traza.datos["plan"] = {
+        "tipo": plan.tipo,
+        "n_pasos": len(plan.pasos),
+        "fuentes": [p.fuente for p in plan.pasos],
+        "respaldo": plan.motivo.startswith("Plan de respaldo"),
+    }
+
+    citados: list[dict] = []
+    notas: list[str] = []
+    cortada = False
+    texto_crudo = None   # lo que escribió el modelo, antes de resolver las citas
+    resultados: list[dict] = []
+    if plan.tipo == "fuera_de_alcance":
+        respuesta = MENSAJE_FUERA_DE_ALCANCE
+    elif plan.tipo == "redactar":
+        with traza.etapa("escritura"):
+            respuesta = _mensaje_de_borrador(estado)
+    else:
+        with traza.etapa("recuperacion"):
+            resultados = ejecutar_plan(plan)
+        traza.datos["pasos_ms"] = [{"orden": r["orden"], "fuente": r["fuente"], "ms": r["ms"]} for r in resultados]
+        with traza.etapa("generacion"):
+            texto, cortada = redactar_respuesta(pregunta, resultados, contexto)
+            texto_crudo = texto
+            respuesta, citados = resolver_citas(texto, resultados)
+            if cortada:
+                respuesta += NOTA_RESPUESTA_CORTADA
+            notas, usados = notas_de_lecturas(resultados, respuesta)
+            for nota in notas:
+                respuesta += "\n\n" + nota
+            ya_citados = {f["id"] for f in citados}
+            citados += [f for f in usados if f["id"] not in ya_citados]
+            respuesta += pie_de_fuentes(citados)
+
+    por_fuente: dict[str, int] = {}
+    for r in resultados:
+        if r["fuente"] != "calculo":
+            por_fuente[r["fuente"]] = por_fuente.get(r["fuente"], 0) + len(r["fragmentos"])
+    traza.datos["recuperacion"] = {
+        "fragmentos": sum(por_fuente.values()),
+        "por_fuente": por_fuente,
+        "largo_plazo_recuperados": len(recuperados),
+        "largo_plazo_mejor_similitud": getattr(largo_plazo, "mejor_puntaje", None) if largo_plazo is not None else None,
+    }
+    traza.datos["respuesta"] = {
+        "tipo": {"fuera_de_alcance": "fuera_de_alcance", "redactar": "borrador"}.get(plan.tipo, "normativa"),
+        "caracteres": len(respuesta),
+        "cortada": cortada,
+        "citas_unicas": len(citados),
+        "citas_no_verificadas": respuesta.count("[cita no verificada]"),
+        "nota_lectura_alternativa": bool(notas),
+    }
+
+    with traza.etapa("memoria"):
+        if plan.tipo in NORMATIVOS:
+            if estado is not None:
+                estado.registrar(pregunta, citados)
+            if largo_plazo is not None:
+                largo_plazo.guardar_turno(getattr(memoria, "session_id", None), pregunta, respuesta)
+        if memoria is not None:
+            memoria.guardar("user", pregunta)
+            memoria.guardar("assistant", respuesta)
+
+    citas = [{"id": f["id"], "fuente": f["fuente"], "pagina": f["pagina"]} for f in citados]
+    return {
+        "respuesta": respuesta, "plan": plan, "resultados": resultados, "citas": citas,
+        "cortada": cortada, "recuperados": recuperados, "texto_crudo": texto_crudo,
+    }
+
+
+def responder_con_traza(pregunta: str, memoria=None, estado=None, largo_plazo=None,
+                        observador=None, etiquetas: dict | None = None) -> dict:
     """
     Devuelve la respuesta junto con el plan y los pasos ejecutados (evidencia).
 
@@ -353,54 +471,51 @@ def responder_con_traza(pregunta: str, memoria=None, estado=None, largo_plazo=No
     - estado: EstadoSesion; lo que necesita la herramienta de escritura.
     - largo_plazo: MemoriaLargoPlazo; conversaciones anteriores del usuario, recuperadas
       por similitud semántica.
+    - observador: función que recibe el registro de métricas del turno, incluso si hubo un
+      error. Si falla, el error del observador no interrumpe al agente.
+    - etiquetas: datos que se agregan al registro (por ejemplo escenario y repetición).
+
+    El mensaje del estudiante se enmascara (RUT, correo, teléfono) antes de que lo vea
+    cualquier componente: la memoria, el planificador y el modelo reciben solo la versión
+    enmascarada.
     """
-    historial = memoria.texto() if memoria is not None else ""
-    recuperados: list[dict] = []
-    if largo_plazo is not None:
-        recuperados = largo_plazo.recuperar(pregunta, excluir_sesion=getattr(memoria, "session_id", None))
-    bloque_previo = formatear_recuperados(recuperados)
-    contexto = f"{historial}\n\n{bloque_previo}" if historial and bloque_previo else (historial or bloque_previo)
+    traza = Traza()
+    antes_planificador = _llm_planificador.instantanea()
+    antes_respuesta = _llm_respuesta.instantanea()
 
-    plan = crear_plan(pregunta, _llm_planificador, contexto)
+    original = pregunta
+    pregunta = enmascarar_datos_personales(original)
+    pii = pregunta != original
 
-    citados: list[dict] = []
-    cortada = False
-    texto_crudo = None   # lo que escribió el modelo, antes de resolver las citas
-    if plan.tipo == "fuera_de_alcance":
-        resultados = []
-        respuesta = MENSAJE_FUERA_DE_ALCANCE
-    elif plan.tipo == "redactar":
-        resultados = []
-        respuesta = _mensaje_de_borrador(estado)
-    else:
-        resultados = ejecutar_plan(plan)
-        texto, cortada = redactar_respuesta(pregunta, resultados, contexto)
-        texto_crudo = texto
-        respuesta, citados = resolver_citas(texto, resultados)
-        if cortada:
-            respuesta += NOTA_RESPUESTA_CORTADA
-        notas, usados = notas_de_lecturas(resultados, respuesta)
-        for nota in notas:
-            respuesta += "\n\n" + nota
-        ya_citados = {f["id"] for f in citados}
-        citados += [f for f in usados if f["id"] not in ya_citados]
-        respuesta += pie_de_fuentes(citados)
-
-    if plan.tipo in NORMATIVOS:
-        if estado is not None:
-            estado.registrar(pregunta, citados)
-        if largo_plazo is not None:
-            largo_plazo.guardar_turno(getattr(memoria, "session_id", None), pregunta, respuesta)
-
-    if memoria is not None:
-        memoria.guardar("user", pregunta)
-        memoria.guardar("assistant", respuesta)
-
-    citas = [{"id": f["id"], "fuente": f["fuente"], "pagina": f["pagina"]} for f in citados]
-    return {
-        "respuesta": respuesta, "plan": plan, "resultados": resultados, "citas": citas,
-        "cortada": cortada, "recuperados": recuperados, "texto_crudo": texto_crudo,
-    }
+    salida = None
+    error = None
+    try:
+        salida = _ejecutar_turno(pregunta, memoria, estado, largo_plazo, traza)
+        salida["pregunta_enmascarada"] = pregunta
+        salida["pii_enmascarado"] = pii
+        return salida
+    except BaseException as e:
+        error = e
+        raise
+    finally:
+        registro = construir_registro(
+            traza,
+            session_id=getattr(memoria, "session_id", None),
+            usuario=getattr(largo_plazo, "usuario", None),
+            pregunta=pregunta,
+            pii=pii,
+            etiquetas=etiquetas,
+            uso_planificador=diferencia_uso(antes_planificador, _llm_planificador.instantanea()),
+            uso_respuesta=diferencia_uso(antes_respuesta, _llm_respuesta.instantanea()),
+            error=error,
+        )
+        if salida is not None:
+            salida["metricas"] = registro
+        if observador is not None:
+            try:
+                observador(registro)
+            except Exception as fallo:   # el registro de métricas nunca debe interrumpir al agente
+                print(f"(No se pudo registrar la métrica: {fallo})", file=sys.stderr)
 
 
 def responder(pregunta: str, memoria=None) -> str:
